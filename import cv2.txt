@@ -1,0 +1,145 @@
+import cv2
+import numpy as np
+
+def otsu_manual_rapido(imagen_gris):
+    """
+    Calcula el umbral óptimo de Otsu manualmente.
+    Muy rápido porque opera sobre el histograma (256 valores), no sobre los píxeles.
+    Minimiza la varianza intra-clase.
+    """
+    # Histograma
+    hist = cv2.calcHist([imagen_gris], [0], None, [256], [0, 256])
+    hist = hist.flatten() / hist.sum() # Normalizar probabilidades
+
+    # Variables para el cálculo
+    Q = hist.cumsum() # Probabilidad acumulada
+    bins = np.arange(256) # Niveles de gris
+    
+    fn_min = np.inf
+    thresh = 0
+    
+    # Bucle simple iterando los 256 niveles de gris
+    for i in range(1, 256):
+        p1, p2 = np.split(hist, [i])
+        q1, q2 = Q[i], Q[255] - Q[i]
+        
+        if q1 == 0 or q2 == 0:
+            continue
+            
+        b1, b2 = np.split(bins, [i])
+        
+        # Medias y Varianzas de las dos clases
+        m1 = np.sum(p1 * b1) / q1
+        m2 = np.sum(p2 * b2) / q2
+        v1 = np.sum(((b1 - m1) ** 2) * p1) / q1
+        v2 = np.sum(((b2 - m2) ** 2) * p2) / q2
+        
+        # Función a minimizar (Varianza intra-clase)
+        fn = v1 * q1 + v2 * q2
+        
+        if fn < fn_min:
+            fn_min = fn
+            thresh = i
+            
+    return thresh
+
+def procesar_saliencia_rapida(ruta_imagen):
+    print("1. Cargando imagen...")
+    original = cv2.imread(ruta_imagen)
+    if original is None:
+        print("Error: No se encontró la imagen")
+        return
+
+    h_orig, w_orig = original.shape[:2]
+
+    # --- TRUCO DE VELOCIDAD Y EFECTO ---
+    # Trabajamos todo en una resolución fija pequeña (ancho 320px).
+    # Esto hace el cálculo instantáneo y genera los "bloques" grandes naturalmente.
+    ancho_proceso = 320
+    factor = ancho_proceso / w_orig
+    alto_proceso = int(h_orig * factor)
+    
+    print(f"2. Redimensionando para velocidad a {ancho_proceso}x{alto_proceso}...")
+    img_small = cv2.resize(original, (ancho_proceso, alto_proceso))
+    
+    # Inicializar acumuladores en tamaño pequeño
+    acc_I = np.zeros((alto_proceso, ancho_proceso), dtype="float32")
+    acc_C = np.zeros((alto_proceso, ancho_proceso), dtype="float32")
+    acc_O = np.zeros((alto_proceso, ancho_proceso), dtype="float32")
+
+    # Escalas relativas a la imagen pequeña (1/1, 1/2, 1/4...)
+    num_scales = 5
+    print("3. Calculando mapas de características...")
+    
+    for i in range(num_scales):
+        d = 2**i
+        nw, nh = ancho_proceso // d, alto_proceso // d
+        if nw <= 0 or nh <= 0: break
+        
+        # Escalar hacia abajo
+        scaled = cv2.resize(img_small, (nw, nh))
+        
+        # -- INTENSIDAD --
+        # Invertimos (1-I) porque el fondo es blanco
+        img_f = scaled.astype("float32") / 255.0
+        I = 1.0 - (img_f[:,:,0] + img_f[:,:,1] + img_f[:,:,2]) / 3.0
+        I = np.maximum(0, I)
+        
+        # -- COLOR --
+        b, g, r = cv2.split(img_f)
+        R = np.maximum(0, r - (g + b) / 2)
+        G = np.maximum(0, g - (r + b) / 2)
+        B = np.maximum(0, b - (r + g) / 2)
+        Y = np.maximum(0, (r + g) / 2 - np.abs(r - g) / 2 - b)
+        C = np.abs(R - G) + np.abs(B - Y)
+        
+        # -- ORIENTACIÓN --
+        gray = cv2.cvtColor(scaled, cv2.COLOR_BGR2GRAY).astype("float32")
+        O_scale = np.zeros_like(gray)
+        for theta in [0, np.pi/4, np.pi/2, 3*np.pi/4]:
+            kern = cv2.getGaborKernel((31, 31), 4.0, theta, 10.0, 0.5, 0, ktype=cv2.CV_32F)
+            fimg = cv2.filter2D(gray, cv2.CV_32F, kern)
+            O_scale += np.abs(fimg)
+        
+        # Normalizar cada mapa de escala [0..1]
+        def norm(x): return (x - x.min()) / (x.max() - x.min() + 1e-5)
+        
+        # Acumular (Upscale con NEAREST para mantener bloques definidos)
+        acc_I += cv2.resize(norm(I), (ancho_proceso, alto_proceso), interpolation=cv2.INTER_NEAREST)
+        acc_C += cv2.resize(norm(C), (ancho_proceso, alto_proceso), interpolation=cv2.INTER_NEAREST)
+        acc_O += cv2.resize(norm(O_scale), (ancho_proceso, alto_proceso), interpolation=cv2.INTER_NEAREST)
+
+    # Promediar mapas finales
+    print("4. Combinando mapas...")
+    def norm_final(x): return ((x - x.min()) / (x.max() - x.min() + 1e-5) * 255).astype(np.uint8)
+    
+    S_map = (acc_I + acc_C + acc_O) / 3.0
+    S_uint8 = norm_final(S_map) # Mapa de saliencia en grises (pequeño)
+    
+    # --- BINARIZACIÓN OTSU ---
+    print("5. Calculando umbral óptimo (Otsu)...")
+    umbral = otsu_manual_rapido(S_uint8)
+    print(f"   Umbral encontrado: {umbral}")
+    
+    # Aplicar umbral: 255 si > umbral, 0 si no
+    # Esto crea la máscara binaria pequeña
+    binaria_small = np.where(S_uint8 > umbral, 255, 0).astype(np.uint8)
+    
+    # --- RESCATE FINAL (UPSCALE) ---
+    print("6. Generando imagen final en alta resolución...")
+    # Aquí está la magia: agrandamos la imagen pequeña binaria usando INTER_NEAREST
+    # Esto preserva los "bloques" perfectos sin suavizar los bordes.
+    resultado_final = cv2.resize(binaria_small, (w_orig, h_orig), interpolation=cv2.INTER_NEAREST)
+    
+    # Guardar
+    cv2.imwrite("saliencia_final_bloques.png", resultado_final)
+    print("✅ ¡Listo! Imagen guardada como 'saliencia_final_bloques.png'")
+    
+    # Mostrar (ajustado a pantalla)
+    view = cv2.resize(resultado_final, (800, int(800 * h_orig / w_orig)), interpolation=cv2.INTER_NEAREST)
+    cv2.imshow("Resultado Final (Bloques)", view)
+    cv2.waitKey(0)
+    cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    procesar_saliencia_rapida('input_image.jpeg')
